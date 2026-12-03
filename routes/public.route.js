@@ -10,6 +10,162 @@ const { chatRateLimiter } = require('../middleware/securityMiddleware');
 const User = require('../models/User');
 const { authMiddleware } = require('../middleware/authMiddleware');
 
+async function consumeCustomerChatQuota(userId, count = 1) {
+    const incrementBy = Math.max(1, Number(count) || 1);
+    const now = Date.now();
+
+    const user = await User.findById(userId).lean();
+    if (!user) {
+        return {
+            allowed: false,
+            reason: 'user_not_found',
+            message: 'Associated business account not found.'
+        };
+    }
+
+    if (user.planStatus === 'suspended') {
+        return {
+            allowed: false,
+            reason: 'suspended',
+            message: 'Aapka account suspend hai. Administration se rabta karein.'
+        };
+    }
+
+    if (user.planStatus === 'pending_approval') {
+        return {
+            allowed: false,
+            reason: 'pending_approval',
+            message: 'Aapka plan abhi approval ke intezar mein hai. Approval ke baad chat active hogi.'
+        };
+    }
+
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const GREETING_ONLY_REGEX = /^(hi|hello|hey|assalam o alaikum|salam|ok|okay|thik hai|theek hai|ji|yes|no|thanks|thank you|shukriya)[!.?\s]*$/i;
+
+async function callLLMWithRetry(fn, maxRetries = 1) {
+    let lastErr;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        try {
+            return await fn();
+        } catch (err) {
+            lastErr = err;
+            const status = err.response?.status;
+            if ((status === 429 || status === 503) && attempt < maxRetries) {
+                const retryAfterSec = Number(err.response?.headers?.['retry-after']);
+                const delayMs = !Number.isNaN(retryAfterSec) && retryAfterSec > 0
+                    ? Math.min(retryAfterSec * 1000, 3000)
+                    : 1500;
+                await sleep(delayMs);
+                continue;
+            }
+            throw err;
+        }
+    }
+    throw lastErr;
+}
+
+    const agent = await AgentSetup.findOne({ userId: user._id }).lean();
+    const planType = String(agent?.planType || user.planType || 'free').toLowerCase();
+    const isUnlimited =
+        planType === 'golden' ||
+        (agent ? agent.usageLimit === null : false);
+
+    const expiresAtMs = agent?.planExpiresAt
+        ? new Date(agent.planExpiresAt).getTime()
+        : user.planExpiresAt
+        ? new Date(user.planExpiresAt).getTime()
+        : new Date(user.createdAt || now).getTime() + 30 * 24 * 60 * 60 * 1000;
+
+    const graceMs = agent?.gracePeriodUntil
+        ? new Date(agent.gracePeriodUntil).getTime()
+        : user.gracePeriodUntil
+        ? new Date(user.gracePeriodUntil).getTime()
+        : 0;
+
+    const effectiveExpiryMs = Math.max(expiresAtMs, graceMs);
+
+    if (
+        user.planStatus === 'expired' ||
+        agent?.planStatus === 'expired' ||
+        now >= effectiveExpiryMs
+    ) {
+        if (user.planStatus !== 'expired') {
+            await User.findByIdAndUpdate(
+                user._id,
+                { $set: { planStatus: 'expired' } },
+                { runValidators: false }
+            );
+        }
+        if (agent && agent.planStatus !== 'expired') {
+            await AgentSetup.findByIdAndUpdate(
+                agent._id,
+                { $set: { planStatus: 'expired' } },
+                { runValidators: false }
+            );
+        }
+        return {
+            allowed: false,
+            reason: 'expired',
+            message: 'Aapke plan ki 30 din ki muddat khatam (expire) ho chuki hai. Plans & Billing tab se renew karein.'
+        };
+    }
+
+    if (isUnlimited) {
+        await User.findByIdAndUpdate(
+            user._id,
+            { $inc: { messagesUsed: incrementBy } },
+            { runValidators: false }
+        );
+        return {
+            allowed: true,
+            remainingChats: null
+        };
+    }
+
+    const baseLimit =
+        typeof agent?.usageLimit === 'number'
+            ? agent.usageLimit
+            : typeof user.usageLimit === 'number'
+            ? user.usageLimit
+            : 15;
+    const carryOver = Number(agent?.carryOverChats || user.carryOverChats || 0);
+    const totalLimit = baseLimit + carryOver;
+    const currentUsed = Number(user.messagesUsed || 0);
+
+    if (currentUsed + incrementBy > totalLimit) {
+        await User.findByIdAndUpdate(
+            user._id,
+            { $set: { planStatus: 'expired' } },
+            { runValidators: false }
+        );
+        if (agent && agent.planStatus !== 'expired') {
+            await AgentSetup.findByIdAndUpdate(
+                agent._id,
+                { $set: { planStatus: 'expired' } },
+                { runValidators: false }
+            );
+        }
+        return {
+            allowed: false,
+            reason: 'quota_exhausted',
+            message: 'Aapka message quota mukammal ho gaya hai. Mazeed chats ke liye apna plan upgrade ya renew karein.'
+        };
+    }
+
+    const nextUsed = currentUsed + incrementBy;
+    await User.findByIdAndUpdate(
+        user._id,
+        { $set: { messagesUsed: nextUsed } },
+        { runValidators: false }
+    );
+
+    return {
+        allowed: true,
+        remainingChats: Math.max(0, totalLimit - nextUsed)
+    };
+}
+
 // 1. Lead Register Endpoint (Form tab Submit handler)
 router.post('/register-lead', async (req, res) => {
     try {
@@ -291,7 +447,10 @@ UNRECOGNIZED EMAIL NOTICE:
 - MANDATORY INSTRUCTION: You must politely reply: "Mujhe is email (${clientEmail}) ka koi record nahi mila. Kya aap ise record ke taur par save karna chahte hain? Agar haan, toh apna name aur phone number bhi dein."`;
         } else if (isVerified) {
             const historySummary = lead.chatHistory && lead.chatHistory.length > 0
-                ? lead.chatHistory.slice(-10).map(h => `${h.sender.toUpperCase()}: ${h.message}`).join("\n")
+                ? lead.chatHistory
+                    .slice(-3)
+                    .map(h => `${h.sender.toUpperCase()}: ${String(h.message || '').slice(0, 160)}`)
+                    .join("\n")
                 : "No previous messages.";
 
             customerMemoryContext = `
@@ -315,49 +474,53 @@ UNREGISTERED GUEST VISITOR:
 
         // Step 5: Connected Databases / Sheets Context Fetching
         const dbSetups = await DatabaseSetup.find({ userId: agent.userId }).lean();
-let dbContextString = 'No external database or sheet connected.';
+        let dbContextString = buildFilteredDatabaseContext(dbSetups, message);
 
-if (dbSetups && dbSetups.length > 0) {
-    const userKeywords = message
-        .toLowerCase()
-        .split(/\s+/)
-        .filter(word => word.length > 2);
+        if (dbSetups && dbSetups.length > 0) {
+            const userKeywords = message
+                .toLowerCase()
+                .split(/\s+/)
+                .filter(word => word.length > 2);
 
-    const formattedBlocks = dbSetups.map((db) => {
-        if (!db.tables || db.tables.length === 0) return '';
-        return db.tables
-            .map((t) => {
-                const columns = t.columns || [];
-                const rows = t.rowsData || [];
-                let relevantRows = [];
+            const formattedBlocks = dbSetups.map((db) => {
+                if (!db.tables || db.tables.length === 0) return '';
+                return db.tables
+                    .map((t) => {
+                        const columns = t.columns || [];
+                        const rows = t.rowsData || [];
+                        let relevantRows = [];
 
-                if (userKeywords.length > 0 && rows.length > 0) {
-                    relevantRows = rows.filter((row) => {
-                        const rowString = JSON.stringify(row).toLowerCase();
-                        return userKeywords.some((keyword) => rowString.includes(keyword));
-                    });
-                }
+                        if (userKeywords.length > 0 && rows.length > 0) {
+                            relevantRows = rows.filter((row) => {
+                                const rowString = JSON.stringify(row).toLowerCase();
+                                return userKeywords.some((keyword) => rowString.includes(keyword));
+                            });
+                        }
 
-                const displayRows = relevantRows.length > 0 ? relevantRows.slice(0, 6) : rows.slice(0, 6);
-                const roleLine = t.tableRole ? `Purpose/Role: ${t.tableRole}\n` : '';
+                        const displayRows = relevantRows.length > 0 ? relevantRows.slice(0, 3) : rows.slice(0, 3);
+                        const roleLine = t.tableRole ? `Purpose/Role: ${t.tableRole}\n` : '';
 
-                return [
-                    `Source: ${db.dbName} | Tab/Table: ${t.tableName}`,
-                    roleLine.trim(),
-                    `Columns: ${columns.join(', ')}`,
-                    `Data: ${JSON.stringify(displayRows)}`
-                ]
+                        return [
+                            `Source: ${db.dbName} | Tab/Table: ${t.tableName}`,
+                            roleLine.trim(),
+                            `Columns: ${columns.join(', ')}`,
+                            `Data: ${JSON.stringify(displayRows)}`
+                        ]
+                            .filter(Boolean)
+                            .join('\n');
+                    })
                     .filter(Boolean)
-                    .join('\n');
-            })
-            .filter(Boolean)
-            .join('\n\n');
-    }).filter(Boolean);
+                    .join('\n\n');
+            }).filter(Boolean);
 
-    if (formattedBlocks.length > 0) {
-        dbContextString = formattedBlocks.join('\n\n');
-    }
-}
+            if (formattedBlocks.length > 0) {
+                dbContextString = formattedBlocks.join('\n\n');
+            }
+        }
+
+        const trimmedUserMsg = String(message || '').slice(0, 600);
+        const trimmedBusinessDesc = String(agent.businessDescription || '').slice(0, 800);
+        const safeDbContext = String(dbContextString || '').slice(0, 1800);
 
         const apiKey = agent.customApiKey;
         if (!apiKey) {
@@ -370,34 +533,50 @@ Agent Name: ${agent.agentName}
 ${customerMemoryContext}
 
 BUSINESS CONTEXT:
-${agent.businessDescription}
+${trimmedBusinessDesc}
 
 DATABASE RECORDS:
-${dbContextString}
+${safeDbContext}
 
 INSTRUCTIONS:
 - Be concise, accurate, and helpful.
 - Never use markdown bold asterisks or bullet dashes. Use clean plain text spacing.`;
 
+        const provider = String(agent.provider || 'openai').toLowerCase();
+        const trimmedKey = agent.customApiKey.trim();
+
         let aiReply = "";
-        if (agent.provider === 'groq') {
-            const groqRes = await axios.post("https://api.groq.com/openai/v1/chat/completions", {
-                model: agent.selectedModel || "llama-3.3-70b-versatile",
-                messages: [{ role: "system", content: systemPrompt }, { role: "user", content: message }]
-            }, { headers: { "Authorization": `Bearer ${agent.customApiKey.trim()}` } });
-            aiReply = groqRes.data.choices[0].message.content;
-        } else if (agent.provider === 'gemini') {
-            const geminiModel = agent.selectedModel || "gemini-1.5-flash";
-            const geminiRes = await axios.post(`https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent?key=${agent.customApiKey.trim()}`, {
-                contents: [{ role: "user", parts: [{ text: `${systemPrompt}\n\nUser Question: ${message}` }] }]
-            });
-            aiReply = geminiRes.data.candidates[0].content.parts[0].text;
-        } else {
-            const openAiRes = await axios.post("https://api.openai.com/v1/chat/completions", {
-                model: agent.selectedModel || "gpt-4o-mini",
-                messages: [{ role: "system", content: systemPrompt }, { role: "user", content: message }]
-            }, { headers: { "Authorization": `Bearer ${agent.customApiKey.trim()}` } });
-            aiReply = openAiRes.data.choices[0].message.content;
+        for (let attempt = 0; attempt <= 1; attempt++) {
+            try {
+                if (provider === 'groq') {
+                    const groqRes = await axios.post("https://api.groq.com/openai/v1/chat/completions", {
+                        model: agent.selectedModel || "llama-3.3-70b-versatile",
+                        max_tokens: 400,
+                        messages: [{ role: "system", content: systemPrompt }, { role: "user", content: trimmedUserMsg }]
+                    }, { headers: { "Authorization": `Bearer ${trimmedKey}` } });
+                    aiReply = groqRes.data.choices[0].message.content;
+                } else if (provider === 'gemini') {
+                    const geminiModel = agent.selectedModel || "gemini-1.5-flash";
+                    const geminiRes = await axios.post(`https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent?key=${trimmedKey}`, {
+                        contents: [{ role: "user", parts: [{ text: `${systemPrompt}\n\nUser Question: ${trimmedUserMsg}` }] }]
+                    });
+                    aiReply = geminiRes.data.candidates[0].content.parts[0].text;
+                } else {
+                    const openAiRes = await axios.post("https://api.openai.com/v1/chat/completions", {
+                        model: agent.selectedModel || "gpt-4o-mini",
+                        max_tokens: 400,
+                        messages: [{ role: "system", content: systemPrompt }, { role: "user", content: trimmedUserMsg }]
+                    }, { headers: { "Authorization": `Bearer ${trimmedKey}` } });
+                    aiReply = openAiRes.data.choices[0].message.content;
+                }
+                break;
+            } catch (llmErr) {
+                if (llmErr.response?.status === 429 && attempt === 0) {
+                    await new Promise((r) => setTimeout(r, 3500));
+                    continue;
+                }
+                throw llmErr;
+            }
         }
 
         // Step 7: Save Chat History in Database Master Lead
@@ -430,14 +609,100 @@ INSTRUCTIONS:
         console.error("AI Model Error:", err.response?.data || err.message);
         const statusCode = err.response?.status;
         if (statusCode === 401) {
-            return res.status(401).json({ success: false, reply: "⚠️ Configured API Key invalid hai." });
+            return res.status(401).json({
+                success: false,
+                reply: "AI service configuration issue. Please contact support."
+            });
         }
         if (statusCode === 429) {
-            return res.status(429).json({ success: false, reply: "⚠️ API Key ka credit/rate limit khatam ho gaya hai." });
+            return res.status(429).json({
+                success: false,
+                reply: "Abhi bohot zyada messages aa rahe hain, baraye meharbani chand second baad dobara koshish karein."
+            });
         }
         return res.status(500).json({ success: false, message: "AI service unavailable." });
     }
 });
+
+function buildFilteredDatabaseContext(dbSetups, message = '') {
+    if (!Array.isArray(dbSetups) || dbSetups.length === 0) {
+        return 'No external database or sheet connected.';
+    }
+
+    const userKeywords = String(message || '')
+        .toLowerCase()
+        .split(/\s+/)
+        .filter((word) => word.length > 2);
+
+    const formattedBlocks = dbSetups
+        .map((db) => {
+            if (!Array.isArray(db.tables) || db.tables.length === 0) return '';
+
+            const tableBlocks = db.tables
+                .map((t) => {
+                    // 1. Unchecked table ko skip karein
+                    if (t.isSelected === false) return '';
+
+                    const allCols = Array.isArray(t.columns)
+                        ? t.columns.map((c) => (typeof c === 'string' ? c : c.name || c.columnName)).filter(Boolean)
+                        : [];
+
+                    // 2. Sirf checked columns (selectedColumns) allow karein
+                    const hasSelectedColsArray = Array.isArray(t.selectedColumns);
+                    const allowedCols = hasSelectedColsArray
+                        ? t.selectedColumns
+                              .map((c) => (typeof c === 'string' ? c : c.name || c.columnName))
+                              .filter(Boolean)
+                        : allCols;
+
+                    // Agar table ke saare columns uncheck kar diye gaye hain, toh AI ko kuch na bhejein
+                    if (allowedCols.length === 0) return '';
+
+                    const allowedColSet = new Set(allowedCols.map((c) => String(c).toLowerCase()));
+
+                    // 3. Rows mein se sirf allowed columns ka data rakhein (unchecked columns strip karein)
+                    const sanitizedRows = (Array.isArray(t.rowsData) ? t.rowsData : []).map((row) => {
+                        if (!row || typeof row !== 'object') return row;
+                        const filteredRow = {};
+                        for (const [key, val] of Object.entries(row)) {
+                            if (allowedColSet.has(String(key).toLowerCase())) {
+                                filteredRow[key] = val;
+                            }
+                        }
+                        return filteredRow;
+                    });
+
+                    let relevantRows = [];
+                    if (userKeywords.length > 0 && sanitizedRows.length > 0) {
+                        relevantRows = sanitizedRows.filter((row) => {
+                            const rowString = JSON.stringify(row).toLowerCase();
+                            return userKeywords.some((keyword) => rowString.includes(keyword));
+                        });
+                    }
+
+                    const displayRows =
+                        relevantRows.length > 0 ? relevantRows.slice(0, 6) : sanitizedRows.slice(0, 6);
+                    const roleLine = t.tableRole ? `Purpose/Role: ${t.tableRole}\n` : '';
+
+                    return [
+                        `Source: ${db.dbName} | Tab/Table: ${t.tableName}`,
+                        roleLine.trim(),
+                        `Columns: ${allowedCols.join(', ')}`,
+                        `Data: ${JSON.stringify(displayRows)}`
+                    ]
+                        .filter(Boolean)
+                        .join('\n');
+                })
+                .filter(Boolean);
+
+            return tableBlocks.join('\n\n');
+        })
+        .filter(Boolean);
+
+    return formattedBlocks.length > 0
+        ? formattedBlocks.join('\n\n')
+        : 'No active tables or columns selected for AI.';
+}
 
 router.post('/platform-sales-chat', async (req, res) => {
     try {
@@ -539,49 +804,8 @@ router.post('/platform-sales-chat', async (req, res) => {
             : 'No website navigation routes configured.';
 
 const dbSetups = await DatabaseSetup.find({ userId: agent.userId }).lean();
-let dbContextString = 'No external database or sheet connected.';
+let dbContextString = buildFilteredDatabaseContext(dbSetups, message);
 
-if (dbSetups && dbSetups.length > 0) {
-    const userKeywords = message
-        .toLowerCase()
-        .split(/\s+/)
-        .filter(word => word.length > 2);
-
-    const formattedBlocks = dbSetups.map((db) => {
-        if (!db.tables || db.tables.length === 0) return '';
-        return db.tables
-            .map((t) => {
-                const columns = t.columns || [];
-                const rows = t.rowsData || [];
-                let relevantRows = [];
-
-                if (userKeywords.length > 0 && rows.length > 0) {
-                    relevantRows = rows.filter((row) => {
-                        const rowString = JSON.stringify(row).toLowerCase();
-                        return userKeywords.some((keyword) => rowString.includes(keyword));
-                    });
-                }
-
-                const displayRows = relevantRows.length > 0 ? relevantRows.slice(0, 6) : rows.slice(0, 6);
-                const roleLine = t.tableRole ? `Purpose/Role: ${t.tableRole}\n` : '';
-
-                return [
-                    `Source: ${db.dbName} | Tab/Table: ${t.tableName}`,
-                    roleLine.trim(),
-                    `Columns: ${columns.join(', ')}`,
-                    `Data: ${JSON.stringify(displayRows)}`
-                ]
-                    .filter(Boolean)
-                    .join('\n');
-            })
-            .filter(Boolean)
-            .join('\n\n');
-    }).filter(Boolean);
-
-    if (formattedBlocks.length > 0) {
-        dbContextString = formattedBlocks.join('\n\n');
-    }
-}
 
         // 5. User ka apna system prompt + database context
         const systemPrompt = `You are an intelligent AI assistant for "${agent.businessName || owner.businessName || 'Business'}".

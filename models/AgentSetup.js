@@ -12,6 +12,7 @@ const agentSetupSchema = new mongoose.Schema({
     planStatus: { type: String, enum: ['active', 'pending_approval', 'suspended', 'inactive', 'expired'], default: 'active' },
     planStartedAt: { type: Date, default: Date.now },
     planExpiresAt: { type: Date, default: () => new Date(Date.now() + 30 * 24 * 60 * 60 * 1000) },
+    planEndDate: { type: Date, default: null },
     gracePeriodUntil: { type: Date, default: null },
     usageLimit: { type: Number, default: 15 }, // null for 'golden' (Unlimited)
     messagesUsed: { type: Number, default: 0 },

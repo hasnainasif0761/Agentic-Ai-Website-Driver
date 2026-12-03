@@ -13,6 +13,8 @@ const publicRoutes = require('./routes/public.route');
 const adminRoutes = require('./routes/admin.routes');
 const Upgraderouter = require('./routes/subscription.routes')
 const { RunSubscriptionLifecycleCheck } = require('./controller/subscription.controller');
+const { serveLiveWebsite } = require('./controller/website.controller');
+const websiteRoutes = require("./routes/website.routes")
 
 const app = express();
 const server = http.createServer(app);
@@ -38,6 +40,11 @@ app.use(express.urlencoded({ extended: true }));
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 // Public folder se static html/css/js serve karein
 app.use(express.static(path.join(__dirname, 'public')));
+
+app.use('/uploads', express.static('uploads'));
+app.get('/:username', serveLiveWebsite);
+app.use('/api', websiteRoutes);
+
 
 app.use('/api/public', publicRoutes);
 app.use('/api/admin', adminRoutes);

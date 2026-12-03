@@ -2,37 +2,42 @@ const User = require('../models/User');
 const AgentSetup = require('../models/AgentSetup');
 const AdminAuditLog = require('../models/AdminAuditLog');
 const SystemAnnouncement = require('../models/SystemAnnouncement');
+const Plan = require('../models/Plan');
 const jwt = require('jsonwebtoken');
 
 const ADMIN_SECRET = process.env.JWT_SECRET || 'super_secret_admin_key';
 
-const PLAN_LIMITS = {
-    free: 100,
-    basic: 1000,
-    silver: 5000,
-    golden: 999999
+const FALLBACK_PLANS = {
+    free: { slug: 'free', priceMonthly: 0, validityDays: 30, messageQuota: 15, isUnlimited: false },
+    basic: { slug: 'basic', priceMonthly: 29, validityDays: 30, messageQuota: 500, isUnlimited: false },
+    silver: { slug: 'silver', priceMonthly: 79, validityDays: 30, messageQuota: 3000, isUnlimited: false },
+    golden: { slug: 'golden', priceMonthly: 149, validityDays: 30, messageQuota: null, isUnlimited: true }
 };
 
-const PLAN_AMOUNTS = {
-    free: 0,
-    basic: 29,
-    silver: 79,
-    golden: 149
-};
+async function loadPlansMap(includeInactive = true) {
+    const map = { ...FALLBACK_PLANS };
+    try {
+        const query = includeInactive ? {} : { isActive: true };
+        const plans = await Plan.find(query).lean();
+        for (const p of plans) {
+            const key = String(p.slug || p.name || '').toLowerCase().trim();
+            if (!key) continue;
+            const isUnlimited = Boolean(p.isUnlimited);
+            map[key] = {
+                ...p,
+                slug: key,
+                priceMonthly: Number(p.priceMonthly) || 0,
+                validityDays: Math.max(1, Number(p.validityDays) || 30),
+                isUnlimited,
+                messageQuota: isUnlimited ? null : Math.max(0, Number(p.messageQuota) || 0)
+            };
+        }
+    } catch (err) {
+        console.error('loadPlansMap error (using fallback):', err.message);
+    }
+    return map;
+}
 
-const TIER_PRICING = {
-    free: 0,
-    basic: 29,
-    silver: 79,
-    golden: 149
-};
-
-const GOVERNANCE_PLAN_QUOTAS = {
-    free: { quota: 15, isUnlimited: false, price: 0 },
-    basic: { quota: 500, isUnlimited: false, price: 29 },
-    silver: { quota: 3000, isUnlimited: false, price: 79 },
-    golden: { quota: null, isUnlimited: true, price: 149 }
-};
 const AdminLogin = async (req, res) => {
     try {
         const { email, password } = req.body;
@@ -65,13 +70,14 @@ const GetAdminStats = async (req, res) => {
         const activeUsers = await User.countDocuments({ planStatus: 'active' });
         const suspendedUsers = await User.countDocuments({ planStatus: 'suspended' });
 
-        const users = await User.find({});
+        const plansMap = await loadPlansMap(true);
+        const users = await User.find({}).lean();
         let mrr = 0;
-        users.forEach(u => {
+
+        users.forEach((u) => {
             if (u.planStatus === 'active') {
-                if (u.planType === 'basic') mrr += 29;
-                if (u.planType === 'silver') mrr += 79;
-                if (u.planType === 'golden') mrr += 149;
+                const key = String(u.planType || 'free').toLowerCase();
+                mrr += Number(plansMap[key]?.priceMonthly) || 0;
             }
         });
 
@@ -96,12 +102,14 @@ const GetAllBusinesses = async (req, res) => {
         const limit = parseInt(req.query.limit) || 6;
         const search = req.query.search || '';
 
-        const query = search 
-            ? { $or: [
-                { name: { $regex: search, $options: 'i' } },
-                { businessName: { $regex: search, $options: 'i' } },
-                { email: { $regex: search, $options: 'i' } }
-              ]} 
+        const query = search
+            ? {
+                  $or: [
+                      { name: { $regex: search, $options: 'i' } },
+                      { businessName: { $regex: search, $options: 'i' } },
+                      { email: { $regex: search, $options: 'i' } }
+                  ]
+              }
             : {};
 
         const total = await User.countDocuments(query);
@@ -125,7 +133,7 @@ const GetAllBusinesses = async (req, res) => {
 
 const UpdateBusinessPlanOrStatus = async (req, res) => {
     try {
-        const { userId } = req.params; // 🟢 yahan id ki jagah userId karein
+        const { userId } = req.params;
         const { actionType, planType, businessName, name, phone, city, country } = req.body;
 
         const user = await User.findById(userId);
@@ -133,37 +141,47 @@ const UpdateBusinessPlanOrStatus = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Business tenant not found.' });
         }
 
-        // 1. NEW ACTION: Change Plan + Save Payment Slip in History
+        const plansMap = await loadPlansMap(true);
+
         if (actionType === 'change_plan_with_slip') {
-            const selectedPlan = (planType || 'basic').toLowerCase();
-            const newLimit = PLAN_LIMITS[selectedPlan] || 1000;
+            const requestedKey = String(planType || 'basic').toLowerCase().trim();
+            const planCfg = plansMap[requestedKey] || plansMap.basic || FALLBACK_PLANS.basic;
+            const selectedPlan = planCfg.slug;
+            const newLimit = planCfg.isUnlimited ? null : planCfg.messageQuota;
+            const validityDays = planCfg.validityDays || 30;
             const slipPath = req.file ? req.file.path.replace(/\\/g, '/') : user.paymentSlip;
+
+            const now = new Date();
+            const nextExpiry = new Date(now.getTime() + validityDays * 24 * 60 * 60 * 1000);
 
             user.planType = selectedPlan;
             user.planStatus = 'active';
             if (slipPath) user.paymentSlip = slipPath;
 
-            // Push into permanent paymentHistory ledger
-            if (!user.paymentHistory) user.paymentHistory = [];
+            if (!Array.isArray(user.paymentHistory)) user.paymentHistory = [];
             user.paymentHistory.unshift({
                 planType: selectedPlan,
+                planName: planCfg.name || selectedPlan.toUpperCase(),
+                amount: planCfg.priceMonthly,
+                currency: planCfg.currency || 'USD',
+                paymentMethod: 'Superadmin Direct Update',
                 slip: slipPath || '',
+                status: 'approved',
                 updatedBy: 'Superadmin',
-                date: new Date()
+                date: now
             });
 
             await user.save();
 
-            // Sync AgentSetup quota & plan status
             const updateAgentFields = {
                 planType: selectedPlan,
                 planStatus: 'active',
-                usageLimit: newLimit
+                usageLimit: newLimit,
+                planStartedAt: now,
+                planExpiresAt: nextExpiry
             };
-            if (selectedPlan === 'golden') {
-                const nextMonth = new Date();
-                nextMonth.setDate(nextMonth.getDate() + 30);
-                updateAgentFields.planEndDate = nextMonth;
+            if (planCfg.isUnlimited) {
+                updateAgentFields.planEndDate = nextExpiry;
             }
 
             await AgentSetup.updateMany({ userId: user._id }, { $set: updateAgentFields });
@@ -175,24 +193,70 @@ const UpdateBusinessPlanOrStatus = async (req, res) => {
             });
         }
 
-        // 2. Existing Approve Action
         if (actionType === 'approve') {
-            const approvedPlan = (planType || user.planType || 'basic').toLowerCase();
-            const newLimit = PLAN_LIMITS[approvedPlan] || 1000;
+            const requestedKey = String(planType || user.planType || 'basic').toLowerCase().trim();
+            const planCfg = plansMap[requestedKey] || plansMap.basic || FALLBACK_PLANS.basic;
+            const approvedPlan = planCfg.slug;
+            const newLimit = planCfg.isUnlimited ? null : planCfg.messageQuota;
+            const validityDays = planCfg.validityDays || 30;
+            const now = new Date();
+            const nextExpiry = new Date(now.getTime() + validityDays * 24 * 60 * 60 * 1000);
 
             user.planType = approvedPlan;
             user.planStatus = 'active';
+
+            if (Array.isArray(user.paymentHistory) && user.paymentHistory.length > 0) {
+                let updatedPendingEntry = false;
+                user.paymentHistory = user.paymentHistory.map((entry) => {
+                    const plainEntry = typeof entry.toObject === 'function' ? entry.toObject() : { ...entry };
+                    const entryPlan = String(plainEntry.planType || '').toLowerCase();
+                    if (
+                        !updatedPendingEntry &&
+                        plainEntry.status === 'pending_approval' &&
+                        (!planType || entryPlan === approvedPlan)
+                    ) {
+                        updatedPendingEntry = true;
+                        return {
+                            ...plainEntry,
+                            planType: approvedPlan,
+                            status: 'approved',
+                            updatedBy: 'Superadmin',
+                            date: now
+                        };
+                    }
+                    return plainEntry;
+                });
+
+                if (!updatedPendingEntry) {
+                    user.paymentHistory.unshift({
+                        planType: approvedPlan,
+                        amount: planCfg.priceMonthly,
+                        slip: user.paymentSlip || '',
+                        status: 'approved',
+                        updatedBy: 'Superadmin',
+                        date: now
+                    });
+                }
+            }
+
             await user.save();
 
             await AgentSetup.updateMany(
                 { userId: user._id },
-                { $set: { planType: approvedPlan, planStatus: 'active', usageLimit: newLimit } }
+                {
+                    $set: {
+                        planType: approvedPlan,
+                        planStatus: 'active',
+                        usageLimit: newLimit,
+                        planStartedAt: now,
+                        planExpiresAt: nextExpiry
+                    }
+                }
             );
 
             return res.status(200).json({ success: true, message: 'Plan approved & activated.' });
         }
 
-        // 3. Existing Suspend / Activate Toggle
         if (actionType === 'suspend') {
             const newStatus = user.planStatus === 'suspended' ? 'active' : 'suspended';
             user.planStatus = newStatus;
@@ -203,7 +267,6 @@ const UpdateBusinessPlanOrStatus = async (req, res) => {
             return res.status(200).json({ success: true, message: `Account ${newStatus}.` });
         }
 
-        // 4. Existing Edit Details
         if (actionType === 'edit_details') {
             if (businessName) user.businessName = businessName;
             if (name) user.name = name;
@@ -229,7 +292,7 @@ const UpdateBusinessPlanOrStatus = async (req, res) => {
 const DeleteBusiness = async (req, res) => {
     try {
         const { userId } = req.params;
-        const user = await User.findByIdAndDelete(userId);
+        await User.findByIdAndDelete(userId);
         await AgentSetup.findOneAndDelete({ userId });
 
         await AdminAuditLog.create({
@@ -256,7 +319,9 @@ const GetBusinessDetails360 = async (req, res) => {
             success: true,
             user,
             agent,
-            paymentSlips: user.paymentSlip ? [{ slipUrl: user.paymentSlip, uploadedAt: user.createdAt, status: user.planStatus }] : [],
+            paymentSlips: user?.paymentSlip
+                ? [{ slipUrl: user.paymentSlip, uploadedAt: user.createdAt, status: user.planStatus }]
+                : [],
             historyLogs
         });
     } catch (err) {
@@ -312,7 +377,6 @@ const GetBusinessDetailedReport = async (req, res) => {
     try {
         const { userId } = req.params;
 
-        // Explicitly exclude password and raw API key fields
         const business = await User.findById(userId).select(
             '-password -apiKey -openaiApiKey -groqApiKey -geminiApiKey'
         );
@@ -320,6 +384,7 @@ const GetBusinessDetailedReport = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Business not found.' });
         }
 
+        const plansMap = await loadPlansMap(true);
         const agentSetups = await AgentSetup.find({ userId: business._id }).select(
             '-apiKey -openaiApiKey -groqApiKey -geminiApiKey'
         );
@@ -340,8 +405,11 @@ const GetBusinessDetailedReport = async (req, res) => {
 
         let totalPaidAmount = 0;
         const paymentHistory = rawPayments.map((p) => {
-            const planKey = (p.planType || business.planType || 'basic').toLowerCase();
-            const amount = typeof p.amount === 'number' ? p.amount : (PLAN_AMOUNTS[planKey] ?? 0);
+            const planKey = String(p.planType || business.planType || 'basic').toLowerCase();
+            const amount =
+                typeof p.amount === 'number'
+                    ? p.amount
+                    : (plansMap[planKey]?.priceMonthly ?? 0);
             totalPaidAmount += amount;
             return {
                 planType: planKey,
@@ -366,7 +434,9 @@ const GetBusinessDetailedReport = async (req, res) => {
             (sum, s) => sum + (s.messagesUsed || 0),
             business.messagesUsed || 0
         );
-        const usageLimit = primaryAgent.usageLimit ?? business.usageLimit ?? 15;
+        const activePlanKey = String(primaryAgent.planType || business.planType || 'free').toLowerCase();
+        const fallbackQuota = plansMap[activePlanKey]?.messageQuota ?? 15;
+        const usageLimit = primaryAgent.usageLimit ?? business.usageLimit ?? fallbackQuota;
 
         const aiSetup = {
             aiProvider:
@@ -396,7 +466,7 @@ const GetBusinessDetailedReport = async (req, res) => {
         if (business.planStatus === 'suspended') {
             riskFlags.push('Account is currently suspended.');
         }
-        if (usageLimit > 0 && totalMessagesUsed >= usageLimit) {
+        if (usageLimit !== null && usageLimit > 0 && totalMessagesUsed >= usageLimit) {
             riskFlags.push('Message quota reached 100% limit.');
         }
 
@@ -421,13 +491,6 @@ const GetBusinessDetailedReport = async (req, res) => {
     }
 };
 
-/**
- * GET /api/admin/businesses/pending-expired-alerts
- * Query params:
- *   - status: 'all' | 'pending_approval' | 'expired'
- *   - search: string (businessName, name, email, phone, city)
- *   - limit: number (default 7 for bell dropdown, higher for full page)
- */
 const GetPendingExpiredAlerts = async (req, res) => {
     try {
         const { status = 'all', search = '', limit = 7 } = req.query;
@@ -452,12 +515,13 @@ const GetPendingExpiredAlerts = async (req, res) => {
             ];
         }
 
+        const plansMap = await loadPlansMap(true);
+
         const businesses = await User.find(baseFilter)
             .select('-password')
             .sort({ updatedAt: -1, createdAt: -1 })
             .limit(parsedLimit);
 
-        // Overall metrics across all pending_approval & expired accounts
         const allAlerts = await User.find({
             planStatus: { $in: ['pending_approval', 'expired'] }
         }).select('planType planStatus updatedAt createdAt');
@@ -473,7 +537,8 @@ const GetPendingExpiredAlerts = async (req, res) => {
 
         const enriched = businesses.map((b) => {
             const doc = b.toObject();
-            const tierPrice = TIER_PRICING[(doc.planType || 'free').toLowerCase()] ?? 0;
+            const key = String(doc.planType || 'free').toLowerCase();
+            const tierPrice = plansMap[key]?.priceMonthly ?? 0;
             const refTime = new Date(doc.updatedAt || doc.createdAt || now).getTime();
             const hoursElapsed = Math.max(0, Math.floor((now - refTime) / (1000 * 60 * 60)));
             const daysElapsed = Math.floor(hoursElapsed / 24);
@@ -491,7 +556,8 @@ const GetPendingExpiredAlerts = async (req, res) => {
         });
 
         allAlerts.forEach((item) => {
-            const price = TIER_PRICING[(item.planType || 'free').toLowerCase()] ?? 0;
+            const key = String(item.planType || 'free').toLowerCase();
+            const price = plansMap[key]?.priceMonthly ?? 0;
             const refTime = new Date(item.updatedAt || item.createdAt || now).getTime();
 
             if (item.planStatus === 'pending_approval') {
@@ -527,12 +593,6 @@ const GetPendingExpiredAlerts = async (req, res) => {
     }
 };
 
-/**
- * POST /api/admin/business/:userId/subscription-action
- * Body:
- *   - actionType: 'approve' | 'reject' | 'grace_7d' | 'grace_14d' | 'mark_expired'
- *   - reason?: string
- */
 const HandleSubscriptionGovernanceAction = async (req, res) => {
     try {
         const { userId } = req.params;
@@ -543,28 +603,36 @@ const HandleSubscriptionGovernanceAction = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Business account not found.' });
         }
 
+        const plansMap = await loadPlansMap(true);
+        const freeCfg = plansMap.free || FALLBACK_PLANS.free;
+
         let agent = await AgentSetup.findOne({ userId: user._id });
         if (!agent) {
             agent = await AgentSetup.create({
                 userId: user._id,
                 businessName: user.businessName || '',
-                planType: 'free',
+                planType: freeCfg.slug,
                 planStatus: 'active',
-                usageLimit: 15,
+                usageLimit: freeCfg.isUnlimited ? null : freeCfg.messageQuota,
                 messagesUsed: 0,
-                carryOverChats: 0
+                carryOverChats: 0,
             });
         }
 
         const now = Date.now();
-        const targetPlan = (agent.planType || user.pendingPaymentDetails?.planType || 'basic').toLowerCase();
-        const planCfg = GOVERNANCE_PLAN_QUOTAS[targetPlan] || GOVERNANCE_PLAN_QUOTAS.basic;
-        const isTargetUnlimited = Boolean(planCfg.isUnlimited) || targetPlan === 'golden';
+        const targetKey = String(
+            agent.planType || user.pendingPaymentDetails?.planType || 'basic'
+        ).toLowerCase();
+        const planCfg = plansMap[targetKey] || plansMap.basic || FALLBACK_PLANS.basic;
+        const targetPlan = planCfg.slug;
+        const isTargetUnlimited = Boolean(planCfg.isUnlimited);
+        const baseValidityDays = planCfg.validityDays || 30;
 
-        const prevUnlimited = agent.planType === 'golden' || agent.usageLimit === null;
+        const prevPlanCfg = plansMap[String(agent.planType || 'free').toLowerCase()];
+        const prevUnlimited = Boolean(prevPlanCfg?.isUnlimited) || agent.usageLimit === null;
         const expiresAtMs = agent.planExpiresAt
             ? new Date(agent.planExpiresAt).getTime()
-            : new Date(agent.createdAt || now).getTime() + 30 * 24 * 60 * 60 * 1000;
+            : new Date(agent.createdAt || now).getTime() + baseValidityDays * 24 * 60 * 60 * 1000;
         const graceMs = agent.gracePeriodUntil ? new Date(agent.gracePeriodUntil).getTime() : 0;
         const effectiveExpiryMs = Math.max(expiresAtMs, graceMs);
 
@@ -587,13 +655,13 @@ const HandleSubscriptionGovernanceAction = async (req, res) => {
                     ? prevRemainingChats
                     : 0;
 
-            let totalDays = 30;
+            let totalDays = baseValidityDays;
             if (!isDateExpired && daysRemaining > 0 && daysRemaining <= 5) {
-                totalDays = 30 + daysRemaining;
+                totalDays = baseValidityDays + daysRemaining;
             }
 
             const newExpiresAt = new Date(now + totalDays * 24 * 60 * 60 * 1000);
-            const newLimit = isTargetUnlimited ? null : planCfg.quota;
+            const newLimit = isTargetUnlimited ? null : planCfg.messageQuota;
             const totalQuotaAfterCarryOver = isTargetUnlimited ? null : (newLimit || 0) + carryOverToAdd;
 
             agent.planType = targetPlan;
@@ -629,8 +697,9 @@ const HandleSubscriptionGovernanceAction = async (req, res) => {
                         paymentHistory: {
                             planType: targetPlan,
                             slip: user.paymentSlip || user.pendingPaymentDetails?.paymentSlipUrl || '',
-                            amount: planCfg.price,
+                            amount: planCfg.priceMonthly,
                             updatedBy: 'Superadmin (Approved)',
+                            status:"active",
                             date: new Date()
                         },
                         subscriptionLogs: {

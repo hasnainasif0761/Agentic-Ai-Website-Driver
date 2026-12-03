@@ -18,6 +18,7 @@ const SystemAnnouncement = require('../models/SystemAnnouncement');
 const multer = require('multer');
 const path = require('path')
 const { authMiddleware } = require('../middleware/authMiddleware');
+const { getAllPlans, createPlan, updatePlan, togglePopularPlan, deletePlan } = require('../controller/plan.controller');
 
 const storage = multer.diskStorage({
     destination: (req, file, cb) => {
@@ -55,5 +56,11 @@ router.get('/system-broadcast', async (req, res) => {
         return res.status(500).json({ success: false, message: err.message });
     }
 });
+
+router.get('/plans', getAllPlans);
+router.post('/plans', createPlan);
+router.put('/plans/:id', updatePlan);
+router.put('/plans/:id/popular', togglePopularPlan);
+router.delete('/plans/:id', deletePlan);
 
 module.exports = router;

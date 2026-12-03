@@ -8,6 +8,7 @@ const axios = require('axios');
 const ChatLog = require('../models/ChatLog'); 
 const VisitorLead = require('../models/VisitorLead');
 const AgentSetup = require('../models/AgentSetup');
+const Plan = require('../models/Plan');
 
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
 
@@ -333,6 +334,95 @@ const saveDatabaseSetup = async (req, res) => {
     }
 };
 
+// Update Table & Column Selection in MongoDB (User Isolated)
+const updateDatabaseSetup = async (req, res) => {
+    try {
+        const userId = req.user?.id || req.user?._id;
+        if (!userId) {
+            return res.status(401).json({ success: false, message: "Unauthorized access." });
+        }
+
+        const { setupId } = req.params;
+        const { tables, selectedTables, dbName } = req.body;
+        const incomingTables = Array.isArray(tables) ? tables : selectedTables;
+
+        if (!Array.isArray(incomingTables)) {
+            return res.status(400).json({ success: false, message: "Valid tables array is required." });
+        }
+
+        const setup = await DatabaseSetup.findOne({ _id: setupId, userId });
+        if (!setup) {
+            return res.status(404).json({ success: false, message: "Database setup not found." });
+        }
+
+        // Map incoming selections by tableName so existing rowsData & metadata stay intact
+        const incomingMap = new Map();
+        incomingTables.forEach((t, idx) => {
+            const key = String(t.tableName || t.sheetName || t.name || `Table_${idx + 1}`)
+                .trim()
+                .toLowerCase();
+            incomingMap.set(key, t);
+        });
+
+        const updatedTables = (setup.tables || []).map((existingTbl, idx) => {
+            const tblObj = existingTbl.toObject ? existingTbl.toObject() : { ...existingTbl };
+            const key = String(tblObj.tableName || tblObj.sheetName || `Table_${idx + 1}`)
+                .trim()
+                .toLowerCase();
+            const match = incomingMap.get(key);
+
+            if (!match) {
+                return {
+                    ...tblObj,
+                    isSelected: false,
+                    selectedColumns: []
+                };
+            }
+
+            const isSelected =
+                match.isSelected !== undefined
+                    ? Boolean(match.isSelected)
+                    : match.checked !== undefined
+                    ? Boolean(match.checked)
+                    : true;
+
+            // Support both ['col1', 'col2'] (active columns) and [{ name: 'col1', checked: false }]
+            let selectedColumns = [];
+            if (Array.isArray(match.selectedColumns)) {
+                selectedColumns = match.selectedColumns;
+            } else if (Array.isArray(match.columns)) {
+                selectedColumns = match.columns
+                    .filter((c) => (typeof c === 'string' ? true : c.checked !== false))
+                    .map((c) => (typeof c === 'string' ? c : c.name || c.columnName));
+            }
+
+            return {
+                ...tblObj,
+                isSelected,
+                selectedColumns
+            };
+        });
+
+        setup.tables = updatedTables;
+        if (typeof dbName === 'string' && dbName.trim()) {
+            setup.dbName = dbName.trim();
+        }
+        setup.lastSyncedAt = new Date();
+        setup.markModified('tables');
+
+        await setup.save();
+
+        return res.status(200).json({
+            success: true,
+            message: "Table and column selection saved to database.",
+            setup
+        });
+    } catch (error) {
+        console.error("Update Database Setup Error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
 // 4. Fetch Recent Saved Setups (Strictly User Specific)
 const getRecentSetups = async (req, res) => {
     try {
@@ -372,6 +462,7 @@ const getDashboardStats = async (req, res) => {
 
         const agent = await AgentSetup.findOne({ userId });
         
+
         return res.status(200).json({
             totalDatabasesCount: totalDatabases.length,
             totalTablesCount: totalTables,
@@ -494,36 +585,40 @@ const getLeadHistoryByVisitor = async (req, res) => {
     }
 };
 
-const planUpgradeFunc = async(req,res)=>{
+const planUpgradeFunc = async (req, res) => {
     try {
-        const { requestedPlan } = req.body; // 'basic', 'silver', 'golden'
-        const userId = req.user.id; // Assuming auth middleware provides req.user
+        const requestedPlan = String(req.body.requestedPlan || '').toLowerCase().trim();
+        const userId = req.user.id;
 
-        if (!['basic', 'silver', 'golden'].includes(requestedPlan)) {
+        if (!requestedPlan || requestedPlan === 'free') {
             return res.status(400).json({ success: false, message: "Invalid plan selected." });
         }
 
-        // Find agent belonging to this user
+        // Dynamic check against active DB plans (with fallback to basic/silver/golden)
+        const dbPlan = await Plan.findOne({ slug: requestedPlan, isActive: true }).lean();
+        const isKnownFallback = ['basic', 'silver', 'golden'].includes(requestedPlan);
+        if (!dbPlan && !isKnownFallback) {
+            return res.status(400).json({ success: false, message: "Selected plan is not available." });
+        }
+
         const agent = await AgentSetup.findOne({ userId });
         if (!agent) {
             return res.status(404).json({ success: false, message: "AI Agent not found for this profile." });
         }
 
         if (agent.planStatus === 'pending_approval') {
-            return res.status(400).json({ 
-                success: false, 
-                message: "⚠️ Aapka ek plan upgrade request pehle se hi admin approval ke liye pending hai. Aap naya plan khareedne se pehle current request ke approve hone ka wait karein." 
+            return res.status(400).json({
+                success: false,
+                message: "⚠️ Aapka ek plan upgrade request pehle se hi admin approval ke liye pending hai. Aap naya plan khareedne se pehle current request ke approve hone ka wait karein."
             });
         }
 
-        // Generate a dummy transaction ID for tracking
         const txnId = 'TXN_NWEB_' + Math.floor(100000 + Math.random() * 900000);
 
-        // Update agent status to pending approval
         agent.planStatus = 'pending_approval';
         agent.pendingPaymentDetails = {
             transactionId: txnId,
-            requestedPlan: requestedPlan,
+            requestedPlan: dbPlan?.slug || requestedPlan,
             submittedAt: new Date()
         };
 
@@ -538,10 +633,10 @@ const planUpgradeFunc = async(req,res)=>{
         console.error("Plan Upgrade Request Error:", err);
         return res.status(500).json({ success: false, message: err.message });
     }
-}
+};
 
-const approvedPlanFunc = async (req,res)=>{
-try {
+const approvedPlanFunc = async (req, res) => {
+    try {
         const { agentId } = req.params;
         const agent = await AgentSetup.findById(agentId);
 
@@ -549,40 +644,42 @@ try {
             return res.status(404).json({ success: false, message: "Agent not found." });
         }
 
-        const requestedPlan = agent.pendingPaymentDetails?.requestedPlan || 'basic';
+        const requestedPlan = String(agent.pendingPaymentDetails?.requestedPlan || 'basic').toLowerCase().trim();
+        const dbPlan = await Plan.findOne({ slug: requestedPlan }).lean();
+
+        const fallbackQuotas = { basic: 500, silver: 3000, golden: null };
+        const isUnlimited = dbPlan ? Boolean(dbPlan.isUnlimited) : requestedPlan === 'golden';
+        const quotaLimit = isUnlimited
+            ? null
+            : dbPlan
+            ? Math.max(0, Number(dbPlan.messageQuota) || 0)
+            : (fallbackQuotas[requestedPlan] ?? 500);
+        const validityDays = dbPlan ? Math.max(1, Number(dbPlan.validityDays) || 30) : 30;
+
         const now = new Date();
+        const expiryDate = new Date(now.getTime() + validityDays * 24 * 60 * 60 * 1000);
 
-        // Configure limits based on plan type
-        agent.planType = requestedPlan;
+        agent.planType = dbPlan?.slug || requestedPlan;
         agent.planStatus = 'active';
-        agent.messagesUsed = 0; // Reset usage counter on upgrade
+        agent.messagesUsed = 0;
+        agent.usageLimit = quotaLimit;
+        agent.planStartDate = now;
+        agent.planStartedAt = now;
+        agent.planEndDate = expiryDate;
+        agent.planExpiresAt = expiryDate;
 
-        if (requestedPlan === 'basic') {
-            agent.usageLimit = 500;
-        } else if (requestedPlan === 'silver') {
-            agent.usageLimit = 3000;
-        } else if (requestedPlan === 'golden') {
-            agent.usageLimit = 999999; // Unlimited / Fair use
-            // Set 1 Month Expiry for Golden Plan
-            const oneMonthLater = new Date();
-            oneMonthLater.setMonth(now.getMonth() + 1);
-            agent.planStartDate = now;
-            agent.planEndDate = oneMonthLater;
-        }
-
-        // Clear pending details
         agent.pendingPaymentDetails = undefined;
         await agent.save();
 
         return res.status(200).json({
             success: true,
-            message: `Plan successfully approved and upgraded to ${requestedPlan.toUpperCase()}!`
+            message: `Plan successfully approved and upgraded to ${(dbPlan?.slug || requestedPlan).toUpperCase()}!`
         });
     } catch (err) {
         console.error("Admin Approval Error:", err);
         return res.status(500).json({ success: false, message: err.message });
     }
-}
+};
 
 const visitor_chat = async(req,res)=>{
     try {
@@ -733,4 +830,94 @@ async function loadSpreadsheetWorkbook({ file, googleSheetUrl }) {
     throw new Error("Please provide a Google Sheet URL or upload an Excel file.");
 }
 
-module.exports = { connectDatabase,visitor_chat,approvedPlanFunc,planUpgradeFunc,getLeadHistoryByVisitor,chat_analytics, handleAgentChat, saveDatabaseSetup, getDashboardStats, getRecentSetups, fetchDatabases, fetchTables, handleFetchdata, inspectSpreadsheetTabs };
+const deleteDatabase = async(req,res)=>{
+
+    try {
+    const userId = req.params.setupId
+
+    const deleteUser = await DatabaseSetup.findByIdAndDelete(userId)
+
+    res.json({message:"Database Delete Successfully"})
+    } catch (error) {
+        res.send(error)    
+    }
+}
+
+const getExcelSheet = async(req,res) =>{
+    try {
+        const userId = req.user._id || req.user.id;
+
+        // Latest saved setup fetch karein (aur user ke total saved setups count karein)
+        const setups = await DatabaseSetup.find({ userId })
+            .sort({ lastSyncedAt: -1, createdAt: -1 })
+            .lean();    
+        if (!setups || setups.length === 0) {
+            return res.status(200).json({
+                success: true,
+                hasSavedSheet: false,
+                sourceName: '',
+                dataSourceType: 'googlesheet',
+                sheets: [],
+                savedDatabasesCount: 0
+            });
+        }
+
+        // Latest Excel / sheet setup (ya pehla latest setup)
+        const latestExcelSetup =
+            setups.find((s) =>
+                ['googlesheet', 'excel', 'sheet', 'csv'].includes(
+                    String(s.sourceType || '').toLowerCase()
+                )
+            ) || setups[0];
+
+        const rawTables = Array.isArray(latestExcelSetup.tables)
+            ? latestExcelSetup.tables
+            : [];
+
+        const sheets = rawTables.map((tbl, idx) => {
+            const rowsData = Array.isArray(tbl.rowsData) ? tbl.rowsData : [];
+            const columns = Array.isArray(tbl.columns) && tbl.columns.length > 0
+                ? tbl.columns
+                : Array.isArray(tbl.selectedColumns) && tbl.selectedColumns.length > 0
+                ? tbl.selectedColumns
+                : rowsData[0]
+                ? Object.keys(rowsData[0])
+                : [];
+
+            const allColumns = rowsData[0]
+                ? Array.from(new Set([...columns, ...Object.keys(rowsData[0])]))
+                : columns;
+
+            return {
+                sheetName: tbl.tableName || `Sheet_${idx + 1}`,
+                columns,
+                allColumns,
+                rowsData,
+                rowCount: rowsData.length,
+                tableRole: tbl.tableRole || '',
+                isSelected: tbl.isSelected !== false
+            };
+        });
+
+        return res.status(200).json({
+            success: true,
+            hasSavedSheet: sheets.length > 0,
+            setupId: latestExcelSetup._id,
+            sourceName: latestExcelSetup.dbName || 'Uploaded_Excel_Sheet.xlsx',
+            dataSourceType: latestExcelSetup.sourceType || 'googlesheet',
+            status: latestExcelSetup.status || 'Synced',
+            lastSyncedAt: latestExcelSetup.lastSyncedAt || latestExcelSetup.createdAt,
+            sheets,
+            savedDatabasesCount: setups.length
+        });
+    } catch (error) {
+        console.error('Error fetching DatabaseSetup excel sheet:', error);
+        return res.status(500).json({
+            success: false,
+            message: 'DatabaseSetup se Excel sheet fetch karne mein masla aaya.'
+        });
+    }
+}
+
+
+module.exports = { connectDatabase, deleteDatabase, visitor_chat,approvedPlanFunc,planUpgradeFunc,getLeadHistoryByVisitor,chat_analytics, handleAgentChat, saveDatabaseSetup, getDashboardStats, getRecentSetups, fetchDatabases, fetchTables, handleFetchdata, inspectSpreadsheetTabs,updateDatabaseSetup,getExcelSheet };

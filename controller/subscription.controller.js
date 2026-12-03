@@ -1,17 +1,79 @@
 const User = require('../models/User');
 const AgentSetup = require('../models/AgentSetup');
 const AdminAuditLog = require('../models/AdminAuditLog');
+const Plan = require('../models/Plan');
+
+const FALLBACK_PLAN_CONFIG = {
+    free: { quota: 15, isUnlimited: false, price: 0, validityDays: 30, rank: 0 },
+    basic: { quota: 500, isUnlimited: false, price: 29, validityDays: 30, rank: 1 },
+    silver: { quota: 3000, isUnlimited: false, price: 79, validityDays: 30, rank: 2 },
+    golden: { quota: null, isUnlimited: true, price: 149, validityDays: 30, rank: 3 }
+};
+
+const VALID_PLANS = ['free', 'basic', 'silver', 'golden'];
+
+const normalizePlanSlug = (rawValue, fallback = null) => {
+    if (!rawValue) return fallback;
+    const cleaned = String(rawValue)
+        .toLowerCase()
+        .trim()
+        .replace(/[-_\s]*plan$/i, '')
+        .trim();
+
+    if (VALID_PLANS.includes(cleaned)) {
+        return cleaned;
+    }
+
+    const matched = VALID_PLANS.find((slug) => cleaned.includes(slug));
+    return matched || fallback;
+};
+
+const getPlanConfigMap = async () => {
+    const defaults = {
+        free: { slug: 'free', name: 'Free Starter', price: 0, quota: 15, isUnlimited: false, days: 30, rank: 0 },
+        basic: { slug: 'basic', name: 'Basic Plan', price: 29, quota: 500, isUnlimited: false, days: 30, rank: 1 },
+        silver: { slug: 'silver', name: 'Silver Growth', price: 79, quota: 3000, isUnlimited: false, days: 30, rank: 2 },
+        golden: { slug: 'golden', name: 'Golden Enterprise', price: 149, quota: null, isUnlimited: true, days: 30, rank: 3 }
+    };
+
+    try {
+        if (!SubscriptionPlan) return defaults;
+        const dbPlans = await SubscriptionPlan.find({ isActive: { $ne: false } }).lean();
+        if (!Array.isArray(dbPlans) || dbPlans.length === 0) return defaults;
+
+        const map = { ...defaults };
+        for (const p of dbPlans) {
+            const slug = normalizePlanSlug(p.slug || p.key || p.name);
+            if (!slug) continue;
+            const isUnlimited = Boolean(p.isUnlimited ?? (slug === 'golden' && !p.quota));
+            map[slug] = {
+                slug,
+                name: p.name || defaults[slug]?.name || `${slug.toUpperCase()} Plan`,
+                price: Number(p.priceMonthly ?? p.price ?? defaults[slug]?.price ?? 0),
+                quota: isUnlimited ? null : Number(p.quota ?? p.messageQuota ?? defaults[slug]?.quota ?? 500),
+                isUnlimited,
+                days: Number(p.days ?? p.validityDays ?? 30),
+                rank: Number(p.rank ?? defaults[slug]?.rank ?? 0)
+            };
+        }
+        return map;
+    } catch (_) {
+        return defaults;
+    }
+};
+
 
 const SubmitPlanUpgrade = async (req, res) => {
     try {
-        const userId = req.user.id; // JWT Auth middleware se aayega
-        const { planType, transactionId } = req.body;
+        const userId = req.user.id;
+        const planType = String(req.body.planType || '').toLowerCase().trim();
+        const transactionId = String(req.body.transactionId || '').trim();
         const paymentSlip = req.file ? req.file.path : '';
 
         if (!planType || !transactionId) {
-            return res.status(400).json({ 
-                success: false, 
-                message: "Plan type and Transaction ID are required." 
+            return res.status(400).json({
+                success: false,
+                message: "Plan type and Transaction ID are required."
             });
         }
 
@@ -20,22 +82,28 @@ const SubmitPlanUpgrade = async (req, res) => {
             return res.status(404).json({ success: false, message: "User account not found." });
         }
 
-        // Strict Enterprise Protection: Duplicate pending request block
         if (user.planStatus === 'pending_approval') {
-            return res.status(400).json({ 
-                success: false, 
-                message: "Aapki payment request pehle se review mein hai. Mazeed request submit karne ki ijazat nahi hai." 
+            return res.status(400).json({
+                success: false,
+                message: "Aapki payment request pehle se review mein hai. Mazeed request submit karne ki ijazat nahi hai."
             });
         }
 
-        // 1. Update User Plan Details using findByIdAndUpdate (Bypasses full-document validation errors)
+        const planMap = await getPlanConfigMap(true);
+        const selectedCfg = planMap[planType] || FALLBACK_PLAN_CONFIG[planType];
+        if (!selectedCfg) {
+            return res.status(400).json({ success: false, message: "Invalid or inactive plan selected." });
+        }
+
+        const resolvedLimit = selectedCfg.isUnlimited ? null : selectedCfg.quota;
+
         const updatedUser = await User.findByIdAndUpdate(
             userId,
             {
-                planType: planType,
+                planType,
                 planStatus: 'pending_approval',
                 pendingPaymentDetails: {
-                    transactionId: transactionId,
+                    transactionId,
                     paymentSlipUrl: paymentSlip,
                     submittedAt: new Date()
                 }
@@ -43,31 +111,21 @@ const SubmitPlanUpgrade = async (req, res) => {
             { new: true, runValidators: false }
         );
 
-        // 2. Fetch-Modify-Save Pattern for AgentSetup Model
         let agent = await AgentSetup.findOne({ userId });
         if (agent) {
             agent.planType = planType;
             agent.planStatus = 'pending_approval';
-
-            if (planType === 'basic') {
-                agent.usageLimit = 500;
-            } else if (planType === 'silver') {
-                agent.usageLimit = 3000;
-            } else if (planType === 'golden') {
-                agent.usageLimit = 99999;
-            }
-
+            agent.usageLimit = resolvedLimit;
             await agent.save();
         } else {
             await AgentSetup.create({
                 userId,
                 planType,
                 planStatus: 'pending_approval',
-                usageLimit: planType === 'basic' ? 1000 : planType === 'silver' ? 5000 : 99999
+                usageLimit: resolvedLimit
             });
         }
 
-        // 3. Record Audit Log
         await AdminAuditLog.create({
             adminEmail: updatedUser.email,
             action: 'CHANGE_PLAN',
@@ -84,17 +142,9 @@ const SubmitPlanUpgrade = async (req, res) => {
                 pendingPaymentDetails: updatedUser.pendingPaymentDetails
             }
         });
-
     } catch (err) {
         return res.status(500).json({ success: false, message: err.message });
     }
-};
-
-const PLAN_CONFIG = {
-    free: { quota: 15, isUnlimited: false, price: 0, rank: 0 },
-    basic: { quota: 500, isUnlimited: false, price: 29, rank: 1 },
-    silver: { quota: 3000, isUnlimited: false, price: 79, rank: 2 },
-    golden: { quota: null, isUnlimited: true, price: 149, rank: 3 }
 };
 
 async function sendLifecycleEmail({ to, subject, text }) {
@@ -106,16 +156,18 @@ async function sendLifecycleEmail({ to, subject, text }) {
     }
 }
 
-async function getOrCreateAgentForUser(userId) {
+async function getOrCreateAgentForUser(userId, planMap = null) {
     let agent = await AgentSetup.findOne({ userId });
     if (!agent) {
+        const map = planMap || (await getPlanConfigMap(false));
+        const freeCfg = map.free || FALLBACK_PLAN_CONFIG.free;
         const user = await User.findById(userId).select('businessName');
         agent = await AgentSetup.create({
             userId,
             businessName: user?.businessName || '',
             planType: 'free',
             planStatus: 'active',
-            usageLimit: PLAN_CONFIG.free.quota,
+            usageLimit: freeCfg.isUnlimited ? null : freeCfg.quota,
             messagesUsed: 0,
             carryOverChats: 0
         });
@@ -123,11 +175,15 @@ async function getOrCreateAgentForUser(userId) {
     return agent;
 }
 
-function computeSubscriptionState(agent) {
+function computeSubscriptionState(agent, planMap = FALLBACK_PLAN_CONFIG) {
     const now = Date.now();
+    const planType = String(agent.planType || 'free').toLowerCase();
+    const planCfg = planMap[planType] || FALLBACK_PLAN_CONFIG[planType] || FALLBACK_PLAN_CONFIG.free;
+    const defaultValidityMs = (planCfg.validityDays || 30) * 24 * 60 * 60 * 1000;
+
     const expiresAtMs = agent.planExpiresAt
         ? new Date(agent.planExpiresAt).getTime()
-        : new Date(agent.createdAt || now).getTime() + 30 * 24 * 60 * 60 * 1000;
+        : new Date(agent.createdAt || now).getTime() + defaultValidityMs;
     const graceMs = agent.gracePeriodUntil ? new Date(agent.gracePeriodUntil).getTime() : 0;
     const effectiveExpiryMs = Math.max(expiresAtMs, graceMs);
 
@@ -135,11 +191,10 @@ function computeSubscriptionState(agent) {
     const daysRemaining = Math.ceil(msRemaining / (1000 * 60 * 60 * 24));
     const isDateExpired = now >= effectiveExpiryMs || agent.planStatus === 'expired';
 
-    const planType = agent.planType || 'free';
-    const isUnlimited = planType === 'golden' || agent.usageLimit === null;
+    const isUnlimited = Boolean(planCfg.isUnlimited) || agent.usageLimit === null;
 
     const used = agent.messagesUsed || 0;
-    const effectiveLimit = isUnlimited ? null : (agent.usageLimit || 0) + (agent.carryOverChats || 0);
+    const effectiveLimit = isUnlimited ? null : (agent.usageLimit ?? planCfg.quota ?? 0) + (agent.carryOverChats || 0);
     const remainingChats = isUnlimited ? null : Math.max(0, effectiveLimit - used);
     const isQuotaExhausted = isUnlimited ? false : remainingChats <= 0;
 
@@ -169,7 +224,7 @@ function computeSubscriptionState(agent) {
         planExpiresAt: new Date(effectiveExpiryMs),
         daysRemaining,
         isDateExpired,
-        usageLimit: isUnlimited ? null : (agent.usageLimit || 0),
+        usageLimit: isUnlimited ? null : (agent.usageLimit ?? planCfg.quota ?? 0),
         carryOverChats: isUnlimited ? 0 : (agent.carryOverChats || 0),
         effectiveLimit,
         messagesUsed: used,
@@ -182,54 +237,109 @@ function computeSubscriptionState(agent) {
 
 const GetSubscriptionStatus = async (req, res) => {
     try {
-        const userId = req.user?._id || req.user?.id || req.query?.userId;
-        const user = await User.findById(userId).select('-password');
+        const userId = resolveUserId(req);
+        if (!userId) {
+            return res.status(401).json({ success: false, message: 'Unauthorized request' });
+        }
+
+        const [user, agent, planMap] = await Promise.all([
+            User.findById(userId).lean(),
+            AgentSetup.findOne({ userId }).lean(),
+            getPlanConfigMap()
+        ]);
+
         if (!user) {
-            return res.status(404).json({ success: false, message: 'User not found.' });
+            return res.status(404).json({ success: false, message: 'User not found' });
         }
 
-        const agent = await getOrCreateAgentForUser(user._id);
-        const state = computeSubscriptionState(agent);
-
-        if (state.isDateExpired && agent.planStatus === 'active') {
-            agent.planStatus = 'expired';
-            agent.carryOverChats = 0;
-            if (!state.isUnlimited) {
-                agent.messagesUsed = agent.usageLimit || 0;
-            }
-            await agent.save();
-        }
+        const subscription = computeSubscriptionSnapshot(user, agent, planMap);
 
         return res.status(200).json({
             success: true,
-            subscription: {
-                ...state,
-                planStatus: state.isDateExpired && agent.planStatus === 'active' ? 'expired' : agent.planStatus,
-                lastNotification: user.lastNotification,
-                subscriptionLogs: (user.subscriptionLogs || []).slice(-10).reverse(),
-                plans: PLAN_CONFIG
-            }
+            subscription
         });
     } catch (error) {
         console.error('GetSubscriptionStatus Error:', error);
-        return res.status(500).json({ success: false, message: 'Failed to load subscription status.' });
+        return res.status(500).json({
+            success: false,
+            message: 'Failed to load subscription status'
+        });
     }
+};
+
+const resolveUserId = (req) => req.user?._id || req.user?.id || req.userId || null;
+
+const computeSubscriptionSnapshot = (user, agent, planMap) => {
+    const rawPlan = agent?.planType || user?.planType || 'free';
+    const planType = normalizePlanSlug(rawPlan, 'free');
+    const planCfg = planMap[planType] || planMap.free;
+
+    const now = new Date();
+    const expiresAt = agent?.planExpiresAt ? new Date(agent.planExpiresAt) : null;
+    const isDateExpired = expiresAt ? expiresAt.getTime() <= now.getTime() : false;
+
+    const daysRemaining = expiresAt
+        ? Math.max(0, Math.ceil((expiresAt.getTime() - now.getTime()) / (1000 * 60 * 60 * 24)))
+        : 30;
+
+    const isUnlimited = Boolean(agent?.isUnlimited ?? planCfg.isUnlimited ?? planType === 'golden');
+    const baseQuota = Number(agent?.messageQuota ?? planCfg.quota ?? 15);
+    const carryOverChats = isUnlimited ? 0 : Number(agent?.carryOverChats || 0);
+    const effectiveLimit = isUnlimited ? null : baseQuota + carryOverChats;
+    const usedChats = Number(agent?.usedMessages || 0);
+    const remainingChats = isUnlimited ? null : Math.max(0, effectiveLimit - usedChats);
+    const isQuotaExhausted = !isUnlimited && remainingChats <= 0;
+
+    let planStatus = agent?.planStatus || user?.planStatus || 'active';
+    if (planStatus === 'active' && isDateExpired) {
+        planStatus = 'expired';
+    }
+
+    const canCustomerChat = planStatus === 'active' && !isDateExpired && !isQuotaExhausted;
+
+    return {
+        planType,
+        planName: planCfg.name,
+        planStatus,
+        planStartedAt: agent?.planStartedAt || user?.createdAt || now,
+        planExpiresAt: expiresAt,
+        daysRemaining,
+        isDateExpired,
+        isUnlimited,
+        baseQuota,
+        carryOverChats,
+        effectiveLimit,
+        usedChats,
+        remainingChats,
+        isQuotaExhausted,
+        canCustomerChat,
+        subscriptionLogs: Array.isArray(agent?.subscriptionLogs)
+            ? [...agent.subscriptionLogs].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)).slice(0, 20)
+            : []
+    };
 };
 
 const ResubscribeOrUpgradePlan = async (req, res) => {
     try {
-        const userId = req.user?._id || req.user?.id || req.body?.userId;
-        const targetPlanType = req.body?.targetPlanType || req.body?.planType;
-        const transactionId = (req.body?.transactionId || '').trim();
-        const slipNote = (req.body?.slipNote || '').trim();
-        const paymentSlip = req.file ? req.file.path : (req.body?.paymentSlip || slipNote || '');
+        const userId = resolveUserId(req);
+        if (!userId) {
+            return res.status(401).json({ success: false, message: 'Unauthorized request' });
+        }
 
-        if (!targetPlanType || targetPlanType === 'free' || !PLAN_CONFIG[targetPlanType]) {
+        const rawPlan = req.body.targetPlanType || req.body.planType || '';
+        const targetPlanType = normalizePlanSlug(rawPlan);
+
+        if (!targetPlanType || targetPlanType === 'free' || !VALID_PLANS.includes(targetPlanType)) {
             return res.status(400).json({
                 success: false,
-                message: 'Free plan cannot be selected. Please choose Basic, Silver, or Golden.'
+                message: 'Invalid plan selected. Please choose Basic, Silver, or Golden.'
             });
         }
+
+        const transactionId = String(req.body.transactionId || '').trim();
+        const slipNote = String(req.body.slipNote || '').trim();
+        const uploadedSlipPath = req.file ? req.file.path.replace(/\\/g, '/') : '';
+        const slipValue = uploadedSlipPath || slipNote || String(req.body.paymentSlip || '').trim();
 
         if (!transactionId) {
             return res.status(400).json({
@@ -238,84 +348,119 @@ const ResubscribeOrUpgradePlan = async (req, res) => {
             });
         }
 
-        const user = await User.findById(userId);
-        if (!user) {
-            return res.status(404).json({ success: false, message: 'User account not found.' });
-        }
-
-        if (user.planStatus === 'pending_approval') {
+        if (!slipValue) {
             return res.status(400).json({
                 success: false,
-                message: 'Aapki payment request pehle se review mein hai.'
+                message: 'Payment screenshot or slip reference is required.'
             });
         }
 
-        const agent = await getOrCreateAgentForUser(user._id);
-        const currentState = computeSubscriptionState(agent);
-        const previousPlan = agent.planType || 'free';
-        const isSamePlan = previousPlan === targetPlanType;
-        const actionType = isSamePlan ? 'resubscribe' : 'switch_plan';
+        const [user, planMap] = await Promise.all([
+            User.findById(userId),
+            getPlanConfigMap()
+        ]);
 
-        const targetIsUnlimited = Boolean(PLAN_CONFIG[targetPlanType].isUnlimited);
-        const carryOverPreview =
-            !targetIsUnlimited &&
-            !currentState.isUnlimited &&
-            !currentState.isDateExpired &&
-            (currentState.remainingChats || 0) > 0
-                ? currentState.remainingChats
-                : 0;
-
-        let totalDaysPreview = 30;
-        if (!currentState.isDateExpired && currentState.daysRemaining > 0 && currentState.daysRemaining <= 5) {
-            totalDaysPreview = 30 + currentState.daysRemaining;
+        if (!user) {
+            return res.status(404).json({ success: false, message: 'User not found' });
         }
 
-        const newPlanQuota = PLAN_CONFIG[targetPlanType].quota; // null for golden
+        let agent = await AgentSetup.findOne({ userId: user._id });
+        const existingPlanSlug = normalizePlanSlug(agent?.planType || user.planType, 'free');
+        const targetCfg = planMap[targetPlanType] || planMap.basic;
 
-        agent.planType = targetPlanType;
-        agent.planStatus = 'pending_approval';
-        agent.usageLimit = newPlanQuota;
-        agent.carryOverChats = carryOverPreview;
-        await agent.save();
+        const now = new Date();
+        const currentExpires = agent?.planExpiresAt ? new Date(agent.planExpiresAt) : null;
+        const isCurrentlyExpired = currentExpires ? currentExpires.getTime() <= now.getTime() : false;
+        const daysLeft = currentExpires
+            ? Math.max(0, Math.ceil((currentExpires.getTime() - now.getTime()) / (1000 * 60 * 60 * 24)))
+            : 0;
 
-        await User.findByIdAndUpdate(
-            userId,
-            {
+        const grantedDays = !isCurrentlyExpired && daysLeft > 0 && daysLeft <= 5 ? 30 + daysLeft : 30;
+        const nextExpiresAt = new Date(now.getTime() + grantedDays * 24 * 60 * 60 * 1000);
+
+        const isTargetUnlimited = Boolean(targetCfg.isUnlimited || targetPlanType === 'golden');
+        const isSourceUnlimited = existingPlanSlug === 'golden';
+        const currentRemaining = isSourceUnlimited
+            ? 0
+            : Math.max(0, Number(agent?.messageQuota || 0) + Number(agent?.carryOverChats || 0) - Number(agent?.usedMessages || 0));
+
+        const carryOverToAdd = !isTargetUnlimited && !isCurrentlyExpired && currentRemaining > 0
+            ? currentRemaining
+            : 0;
+
+        const newQuota = isTargetUnlimited ? null : Number(targetCfg.quota || 500);
+        const actionType = existingPlanSlug === targetPlanType ? 'resubscribe' : 'upgrade';
+
+        // Update User record (pending approval until Superadmin verifies)
+        user.planType = targetPlanType;
+        user.planStatus = 'pending_approval';
+        if (uploadedSlipPath) {
+            user.paymentSlip = uploadedSlipPath;
+        }
+        user.paymentHistory = Array.isArray(user.paymentHistory) ? user.paymentHistory : [];
+        user.paymentHistory.push({
+            planType: targetPlanType,
+            planName: targetCfg.name,
+            amount: Number(targetCfg.price || 0),
+            currency: 'USD',
+            paymentMethod: `Manual Transfer (TXN: ${transactionId})`,
+            slip: slipValue,
+            paymentSlip: slipValue,
+            status: 'pending_approval',
+            updatedBy: user.email || 'Tenant',
+            date: now
+        });
+        await user.save();
+
+        // Update or create AgentSetup with normalized enum planType ('basic' | 'silver' | 'golden')
+        if (!agent) {
+            agent = new AgentSetup({
+                userId: user._id,
+                businessName: user.businessName || user.name || 'Business Workspace',
                 planType: targetPlanType,
                 planStatus: 'pending_approval',
-                paymentSlip,
-                pendingPaymentDetails: {
-                    transactionId,
-                    paymentSlipUrl: paymentSlip,
-                    carryOverPreview,
-                    daysPreview: totalDaysPreview,
-                    submittedAt: new Date()
-                },
-                $push: {
-                    subscriptionLogs: {
-                        action: actionType,
-                        fromPlan: previousPlan,
-                        toPlan: targetPlanType,
-                        carryOverAdded: carryOverPreview,
-                        daysAdded: totalDaysPreview,
-                        note: `Submitted for approval (TXN: ${transactionId}). Quota: ${targetIsUnlimited ? 'Unlimited' : newPlanQuota}, carry-over: ${carryOverPreview}, validity: ${totalDaysPreview} days.`,
-                        createdAt: new Date()
-                    }
-                }
-            },
-            { runValidators: false }
-        );
+                planStartedAt: now,
+                planExpiresAt: nextExpiresAt,
+                isUnlimited: isTargetUnlimited,
+                messageQuota: isTargetUnlimited ? 0 : newQuota,
+                carryOverChats: carryOverToAdd,
+                usedMessages: 0,
+                subscriptionLogs: []
+            });
+        } else {
+            agent.planType = targetPlanType;
+            agent.planStatus = 'pending_approval';
+            agent.planStartedAt = now;
+            agent.planExpiresAt = nextExpiresAt;
+            agent.isUnlimited = isTargetUnlimited;
+            agent.messageQuota = isTargetUnlimited ? 0 : newQuota;
+            agent.carryOverChats = carryOverToAdd;
+            agent.usedMessages = 0;
+        }
+
+        agent.subscriptionLogs = Array.isArray(agent.subscriptionLogs) ? agent.subscriptionLogs : [];
+        agent.subscriptionLogs.push({
+            action: actionType,
+            planType: targetPlanType,
+            note: `Submitted ${targetPlanType.toUpperCase()} request (TXN: ${transactionId}) — Rollover: +${carryOverToAdd}, Validity: ${grantedDays}d (Pending Approval)`,
+            createdAt: now
+        });
+
+        await agent.save();
 
         return res.status(200).json({
             success: true,
-            message: `${targetPlanType.toUpperCase()} request submitted! Status is now Pending Approval.`,
-            planStatus: 'pending_approval'
+            message: `${targetCfg.name} request submitted! Status is now Pending Approval.`,
+            subscription: computeSubscriptionSnapshot(user, agent, planMap)
         });
     } catch (error) {
         console.error('ResubscribeOrUpgradePlan Error:', error);
-        return res.status(500).json({ success: false, message: 'Failed to submit plan request.' });
+        return res.status(500).json({
+            success: false,
+            message: error.message || 'Failed to process plan request'
+        });
     }
-}; 
+};
 
 async function consumeCustomerChatQuota(userId, count = 1) {
     const agent = await AgentSetup.findOne({ userId });
@@ -323,7 +468,8 @@ async function consumeCustomerChatQuota(userId, count = 1) {
         return { allowed: false, reason: 'agent_not_found', message: 'AI Agent setup not found.' };
     }
 
-    const state = computeSubscriptionState(agent);
+    const planMap = await getPlanConfigMap(false);
+    const state = computeSubscriptionState(agent, planMap);
 
     if (!state.canCustomerChat) {
         if (state.isDateExpired && agent.planStatus === 'active') {
@@ -344,7 +490,6 @@ async function consumeCustomerChatQuota(userId, count = 1) {
         };
     }
 
-    // Golden (Unlimited) Plan: Sirf analytics ke liye messagesUsed increment karein, koi numeric cap check nahi
     if (state.isUnlimited) {
         const updatedGoldenAgent = await AgentSetup.findOneAndUpdate(
             {
@@ -359,7 +504,7 @@ async function consumeCustomerChatQuota(userId, count = 1) {
             return {
                 allowed: false,
                 reason: 'plan_expired',
-                message: 'Your Golden plan is not active.'
+                message: 'Your unlimited plan is not active.'
             };
         }
 
@@ -403,7 +548,7 @@ async function consumeCustomerChatQuota(userId, count = 1) {
         };
     }
 
-    const afterState = computeSubscriptionState(updatedAgent);
+    const afterState = computeSubscriptionState(updatedAgent, planMap);
     return {
         allowed: true,
         isUnlimited: false,
@@ -418,6 +563,7 @@ const RunSubscriptionLifecycleCheck = async (req = null, res = null) => {
         const now = Date.now();
         const fiveDaysMs = 5 * 24 * 60 * 60 * 1000;
         const adminEmail = process.env.SUPERADMIN_EMAIL || process.env.ADMIN_EMAIL || '';
+        const planMap = await getPlanConfigMap(false);
 
         const activeAgents = await AgentSetup.find({
             planStatus: 'active',
@@ -431,10 +577,14 @@ const RunSubscriptionLifecycleCheck = async (req = null, res = null) => {
             const user = await User.findById(agent.userId);
             if (!user) continue;
 
-            const isUnlimited = agent.planType === 'golden' || agent.usageLimit === null;
+            const planKey = String(agent.planType || 'basic').toLowerCase();
+            const planCfg = planMap[planKey] || FALLBACK_PLAN_CONFIG[planKey] || FALLBACK_PLAN_CONFIG.basic;
+            const defaultValidityMs = (planCfg.validityDays || 30) * 24 * 60 * 60 * 1000;
+            const isUnlimited = Boolean(planCfg.isUnlimited) || agent.usageLimit === null;
+
             const expiresAtMs = agent.planExpiresAt
                 ? new Date(agent.planExpiresAt).getTime()
-                : new Date(agent.createdAt).getTime() + 30 * 24 * 60 * 60 * 1000;
+                : new Date(agent.createdAt).getTime() + defaultValidityMs;
             const graceMs = agent.gracePeriodUntil ? new Date(agent.gracePeriodUntil).getTime() : 0;
             const effectiveExpiryMs = Math.max(expiresAtMs, graceMs);
             const timeLeft = effectiveExpiryMs - now;
@@ -450,7 +600,7 @@ const RunSubscriptionLifecycleCheck = async (req = null, res = null) => {
                 user.expiredNoticeSent = true;
                 user.lastNotification = {
                     type: '30_day_expired',
-                    message: `Plan (${agent.planType.toUpperCase()}) expired after 30-day validity cycle. Customer AI chat is paused until resubscribed.`,
+                    message: `Plan (${agent.planType.toUpperCase()}) expired after validity cycle. Customer AI chat is paused until resubscribed.`,
                     sentAt: new Date()
                 };
                 user.subscriptionLogs.push({
@@ -459,7 +609,7 @@ const RunSubscriptionLifecycleCheck = async (req = null, res = null) => {
                     toPlan: agent.planType,
                     carryOverAdded: 0,
                     daysAdded: 0,
-                    note: '30-day cycle ended. Customer AI chat paused.',
+                    note: 'Validity cycle ended. Customer AI chat paused.',
                     createdAt: new Date()
                 });
                 await user.save();
@@ -527,7 +677,8 @@ const RunSubscriptionLifecycleCheck = async (req = null, res = null) => {
 };
 
 module.exports = {
-    PLAN_CONFIG,
+    FALLBACK_PLAN_CONFIG,
+    getPlanConfigMap,
     computeSubscriptionState,
     GetSubscriptionStatus,
     ResubscribeOrUpgradePlan,

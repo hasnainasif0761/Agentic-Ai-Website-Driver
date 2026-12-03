@@ -12,6 +12,10 @@ const userSchema = new mongoose.Schema({
         type: String,
         required: [true, "Please enter your name"]
     },
+    username: {
+        type: String,
+        required: [true, "Please enter your Username"]
+    },
     businessName: {
         type: String,
         required: [true, "Please enter your business name"]
@@ -78,7 +82,7 @@ const userSchema = new mongoose.Schema({
         default: null
     },
 
-   reminder5DaysSent: {
+    reminder5DaysSent: {
         type: Boolean,
         default: false
     },
@@ -104,9 +108,18 @@ const userSchema = new mongoose.Schema({
     paymentHistory: [
         {
             planType: { type: String },
-            slip: { type: String },
-            amount: { type: Number },
-            updatedBy: { type: String, default: 'Superadmin' },
+            planName: { type: String },
+            amount: { type: Number, default: 0 },
+            currency: { type: String, default: 'USD' },
+            paymentMethod: { type: String, default: 'JazzCash Manual' },
+            slip: { type: String, default: '' },
+            status: {
+                type: String,
+                enum: ['pending_approval', 'approved', 'rejected'],
+                default: 'pending_approval'
+            },
+            updatedBy: { type: String, default: 'System' },
+            submittedAt: { type: Date, default: Date.now },
             date: { type: Date, default: Date.now }
         }
     ],
